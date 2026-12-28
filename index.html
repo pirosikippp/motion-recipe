@@ -700,6 +700,7 @@ input[type="range"] {
               <option value="em">強調</option>
               <option value="set">セット</option>
               <option value="shake">揺れ</option>
+              <option value="koma">コマ落ち</option>
             </select>
             <div class="seg arrows" id="qk-dir" aria-label="方向"></div>
           </div>
@@ -714,6 +715,14 @@ input[type="range"] {
               <label class="shake-l">長さ<span class="numwrap" data-unit="f"><input type="number" class="num" id="sh-len" min="2" max="300" step="1" value="15" aria-label="揺れの長さ(フレーム)"></span></label>
             </div>
             <p class="note">再生位置から揺れを足します。押すたびに揺れ方が変わります(Premiereには乱数の仕組みがないので、細かいキーフレームとして入ります)</p>
+          </div>
+          <div class="shake-box" data-qk="koma" hidden>
+            <div class="sub-h">文字のガクガク(ジッター)</div>
+            <div class="chiprow" id="km-boil" role="group" aria-label="ガクガクの速さ"></div>
+            <div class="chiprow" id="km-amt" role="group" aria-label="ガクガクの強さ"></div>
+            <div class="sub-h">動き全体のコマ落ち</div>
+            <div class="chiprow" id="km-post" role="group" aria-label="動き全体のコマ落ち"></div>
+            <p class="note">ガクガク＝文字の形だけが震えます。動き全体＝拡大や移動もカクカクになります。両方使ってもOK。</p>
           </div>
           <p class="note">押すと今の動きに足されます。</p>
           <div class="knob-box">
@@ -1168,6 +1177,7 @@ ${pretty(SAMPLES[2])}
       try { renderLayerUI(); } catch (e) {}
       try { if (document.activeElement !== $("ed-shutter")) { const sh = (currentDoc && currentDoc.layers[0] && currentDoc.layers[0].rec.shutter) || 0; $("ed-shutter").value = sh ? sh : ""; } } catch (e) {}
       try { renderLaneOpts(); } catch (e) {}
+      try { syncKoma(); } catch (e) {}
       try { renderAddProp(); } catch (e) {}
       try { localStorage.setItem("motion-recipe", ta.value); } catch (e) {}
       try { onRecipeChange(); } catch (e) {}
@@ -4088,6 +4098,56 @@ ${c.params.map((_, i) => `\t\t\t\t<Param Index="${i}" ObjectRef="${c.p0 + i}"/>`
     commitRaw(raw);
     setPlaying(false); frame = f0; setPlaying(true);
   }
+  // ===== コマ落ち(ワンタッチ設定) =====
+  const KM_BOIL = [["なし", 0], ["ゆっくり", 6], ["ふつう", 10], ["細かく", 15]];
+  const KM_AMT = [["弱", 15], ["中", 25], ["強", 40]];
+  const KM_POST = [["なし", 0], ["15fps", 15], ["12fps", 12], ["8fps", 8]];
+  function kmEdit(fn) { const raw = rawRecipe(); if (!raw) return; pushUndo(); raw.effects = raw.effects || []; fn(raw); if (!raw.effects.length) delete raw.effects; commitRaw(raw); draw(); }
+  function kmState() {
+    const fx = (recipe && recipe.effects) || [];
+    const t = fx.find(e => e.type === "turbulentDisplace"), p = fx.find(e => e.type === "posterizeTime");
+    let boil = 0, amt = 0;
+    if (t) {
+      amt = effectVal(t, "amount", 0);
+      const ks = t.keys.evolution;
+      boil = ks && ks.length > 1 && ks[0].e === "hold" ? Math.round((recipe.fps || 30) / Math.max(1, ks[1].f - ks[0].f)) : -1;
+    }
+    return { boil, amt, post: p ? effectVal(p, "fps", 0) : 0 };
+  }
+  function syncKoma() {
+    const st = kmState();
+    const near = (list, v) => list.reduce((b, x) => Math.abs(x[1] - v) < Math.abs(b[1] - v) ? x : b)[1];
+    document.querySelectorAll("#km-boil button").forEach(b => b.setAttribute("aria-pressed", String(st.boil >= 0 && +b.dataset.v === (st.boil ? near(KM_BOIL.slice(1), st.boil) : 0))));
+    document.querySelectorAll("#km-amt button").forEach(b => b.setAttribute("aria-pressed", String(!!st.boil && +b.dataset.v === near(KM_AMT, st.amt))));
+    document.querySelectorAll("#km-post button").forEach(b => b.setAttribute("aria-pressed", String(+b.dataset.v === (st.post ? near(KM_POST.slice(1), st.post) : 0))));
+  }
+  function kmButtons(id, list, onPick) {
+    list.forEach(([l, v]) => {
+      const b = document.createElement("button"); b.type = "button"; b.textContent = l; b.dataset.v = v;
+      b.addEventListener("click", () => onPick(v));
+      $(id).appendChild(b);
+    });
+  }
+  kmButtons("km-boil", KM_BOIL, v => kmEdit(raw => {
+    const i = raw.effects.findIndex(e => e.type === "turbulentDisplace");
+    if (!v) { if (i >= 0) raw.effects.splice(i, 1); return; }
+    boilFps = v;
+    const ev = boilKeys(raw.fps || 30, v);
+    if (i >= 0) { const e = raw.effects[i]; e.keys = e.keys || {}; e.keys.evolution = ev; }
+    else raw.effects.push({ type: "turbulentDisplace", values: { amount: 25, size: 30 }, keys: { evolution: ev } });
+  }));
+  kmButtons("km-amt", KM_AMT.map(([l, v]) => ["強さ " + l, v]), v => kmEdit(raw => {
+    let e = raw.effects.find(x => x.type === "turbulentDisplace");
+    if (!e) { e = { type: "turbulentDisplace", values: { size: 30 }, keys: { evolution: boilKeys(raw.fps || 30, boilFps) } }; raw.effects.push(e); }
+    e.values = e.values || {}; e.values.amount = v; if (e.keys) delete e.keys.amount;
+  }));
+  kmButtons("km-post", KM_POST, v => kmEdit(raw => {
+    const i = raw.effects.findIndex(e => e.type === "posterizeTime");
+    if (!v) { if (i >= 0) raw.effects.splice(i, 1); return; }
+    if (i >= 0) { const e = raw.effects[i]; e.values = e.values || {}; e.values.fps = v; if (e.keys) delete e.keys.fps; }
+    else raw.effects.push({ type: "posterizeTime", values: { fps: v } });
+  }));
+  syncKoma();
   SHAKES.forEach(sp => {
     const b = document.createElement("button"); b.type = "button"; b.textContent = sp.name;
     b.addEventListener("click", () => addShake(sp));
